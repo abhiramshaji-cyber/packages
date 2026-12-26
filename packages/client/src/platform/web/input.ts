@@ -30,6 +30,7 @@ const defaultConstraints = {
 
 // iOS only lets a stalled context resume during a user gesture
 const RECOVERY_EVENTS = ["touchend", "click", "keydown"] as const;
+const INTERRUPTION_MUTE_WINDOW_MS = 1000;
 
 export type MediaDeviceInputConfig = FormatConfig &
   InputConfig &
@@ -205,14 +206,24 @@ export class MediaDeviceInput implements InputController, InputEventTarget {
   private recoverOnGesture = false;
   private reportedFailure: string | null = null;
   private awaitingSound = false;
+  private mutedAt = 0;
+  private keepMute = false;
 
   private isTrackLost(): boolean {
     const [track] = this.inputStream.getAudioTracks();
-    return track?.muted || track?.readyState === "ended";
+    return (track?.muted && !this.keepMute) || track?.readyState === "ended";
+  }
+
+  private isMuteOlderThanInterruption(): boolean {
+    const [track] = this.inputStream.getAudioTracks();
+    const age = performance.now() - this.mutedAt;
+    return track?.muted && age > INTERRUPTION_MUTE_WINDOW_MS;
   }
 
   private watchTrack() {
     const [track] = this.inputStream.getAudioTracks();
+    this.mutedAt = performance.now();
+    this.keepMute = false;
     track?.addEventListener("mute", this.handleTrackMute);
     track?.addEventListener("unmute", this.updateRecovery);
     track?.addEventListener("ended", this.handleTrackEnded);
@@ -228,12 +239,17 @@ export class MediaDeviceInput implements InputController, InputEventTarget {
   private readonly handleStateChange = () => {
     if (this.context.state !== "running" && this.context.state !== "closed") {
       void this.context.resume().catch(() => {});
+      if (!this.recoverOnGesture) {
+        this.keepMute = this.isMuteOlderThanInterruption();
+      }
       this.setRecoverOnGesture(true);
     }
     this.updateRecovery();
   };
 
   private readonly handleTrackMute = () => {
+    this.mutedAt = performance.now();
+    this.keepMute = false;
     this.reportedFailure = null;
   };
 

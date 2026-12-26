@@ -343,8 +343,9 @@ describe("MediaDeviceInput recovery", () => {
     vi.unstubAllGlobals();
   });
 
-  async function startInput() {
+  async function startInput({ muted = false } = {}) {
     const env = installInputEnvironment();
+    env.track.muted = muted;
     const gestures = new EventTarget();
     const addGesture = vi.spyOn(gestures, "addEventListener");
     const removeGesture = vi.spyOn(gestures, "removeEventListener");
@@ -474,6 +475,144 @@ describe("MediaDeviceInput recovery", () => {
     next.track.setMuted(true);
     await env.tap();
     expect(env.getUserMedia).toHaveBeenCalledOnce();
+    await env.input.close();
+  });
+
+  function useClock() {
+    let now = 5000;
+    vi.stubGlobal("performance", { now: () => now });
+    return {
+      advance(ms: number) {
+        now += ms;
+      },
+    };
+  }
+
+  async function startMutedBeforeInterruption() {
+    const clock = useClock();
+    const env = await startInput();
+    clock.advance(60_000);
+    env.track.setMuted(true);
+    clock.advance(1001);
+    env.setContextState("interrupted");
+    return env;
+  }
+
+  it("resumes the context but keeps a mute older than the interruption", async () => {
+    const env = await startMutedBeforeInterruption();
+    env.audioContext.resume.mockClear();
+
+    await env.tap();
+    expect(env.audioContext.resume).toHaveBeenCalled();
+    expect(env.getUserMedia).not.toHaveBeenCalled();
+    expect(env.waitsForGesture()).toBe(true);
+
+    env.setContextState("running");
+    expect(env.waitsForGesture()).toBe(false);
+    await env.tap();
+    expect(env.getUserMedia).not.toHaveBeenCalled();
+
+    env.setContextState("interrupted");
+    await env.tap();
+    expect(env.getUserMedia).not.toHaveBeenCalled();
+    await env.input.close();
+  });
+
+  it.each([-1000, 0, 1000])(
+    "reopens a microphone muted %i ms after the context stopped",
+    async offset => {
+      const clock = useClock();
+      const env = await startInput();
+      clock.advance(60_000);
+
+      if (offset > 0) {
+        env.setContextState("interrupted");
+        clock.advance(offset);
+        env.track.setMuted(true);
+      } else {
+        env.track.setMuted(true);
+        clock.advance(-offset);
+        env.setContextState("interrupted");
+      }
+
+      await env.tap();
+      expect(env.getUserMedia).toHaveBeenCalledOnce();
+      await env.input.close();
+    }
+  );
+
+  it("still reopens the interruption's own mute when the context changes state later", async () => {
+    const clock = useClock();
+    const env = await startInput();
+
+    env.interruptTrack(env.track);
+    clock.advance(60_000);
+    env.setContextState("interrupted");
+    env.setContextState("suspended");
+
+    await env.tap();
+    expect(env.getUserMedia).toHaveBeenCalledOnce();
+    await env.input.close();
+  });
+
+  it.each([
+    { age: 1000, calls: 1 },
+    { age: 1001, calls: 0 },
+  ])(
+    "counts the age of a track that was already muted when first watched, $age ms",
+    async ({ age, calls }) => {
+      const clock = useClock();
+      const env = await startInput({ muted: true });
+      clock.advance(age);
+
+      env.setContextState("interrupted");
+      await env.tap();
+      expect(env.getUserMedia).toHaveBeenCalledTimes(calls);
+      await env.input.close();
+    }
+  );
+
+  it("reopens a track that is muted again after an unmute ended the kept mute", async () => {
+    const env = await startMutedBeforeInterruption();
+
+    env.track.setMuted(false);
+    await env.tap();
+    expect(env.getUserMedia).not.toHaveBeenCalled();
+
+    env.track.setMuted(true);
+    await env.tap();
+    expect(env.getUserMedia).toHaveBeenCalledOnce();
+    await env.input.close();
+  });
+
+  it("does not carry a kept mute over to a new track", async () => {
+    const env = await startMutedBeforeInterruption();
+    const next = streamFor("headset");
+    next.track.muted = true;
+    env.getUserMedia.mockResolvedValueOnce(next.stream);
+
+    await env.input.setDevice({ inputDeviceId: "headset" });
+    expect(env.getUserMedia).toHaveBeenCalledOnce();
+
+    await env.tap();
+    expect(env.getUserMedia).toHaveBeenCalledTimes(2);
+    await env.input.close();
+  });
+
+  it("reopens a track that ends while its mute is kept, and retries on a tap", async () => {
+    const env = await startMutedBeforeInterruption();
+    env.setContextState("running");
+    env.getUserMedia
+      .mockRejectedValueOnce(failure("NotReadableError"))
+      .mockResolvedValueOnce(streamFor("mic-1").stream);
+
+    env.track.end();
+    await flush();
+    expect(env.getUserMedia).toHaveBeenCalledOnce();
+
+    await env.tap();
+    expect(env.getUserMedia).toHaveBeenCalledTimes(2);
+    expect(env.waitsForGesture()).toBe(false);
     await env.input.close();
   });
 
